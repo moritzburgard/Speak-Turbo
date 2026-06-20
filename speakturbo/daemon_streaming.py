@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-speakturbo daemon - Ultra-fast TTS with TRUE streaming.
+speakturbo daemon - Ultra-fast TTS streaming daemon.
 Auto-shuts down after 1 hour idle.
 """
 
 import asyncio
+import copy
 import struct
 import threading
 import time
@@ -24,13 +25,13 @@ IDLE_TIMEOUT_SECONDS = 3600
 
 _model: Optional[TTSModel] = None
 _voice_states: dict = {}
-_last_request_time: float = time.time()
+_last_request_time: float = 0.0
 
 
 def get_model() -> TTSModel:
     global _model
     if _model is None:
-        print("Loading TTS model...")
+        print("Loading TTS model (this takes 2-5s first time)...")
         _model = TTSModel.load_model()
     return _model
 
@@ -38,7 +39,7 @@ def get_model() -> TTSModel:
 def get_voice_state(voice: str) -> dict:
     global _voice_states
     if voice not in _voice_states:
-        print(f"Loading voice: {voice}")
+        print(f"Loading voice state: {voice}")
         _voice_states[voice] = get_model().get_state_for_audio_prompt(voice)
     return _voice_states[voice]
 
@@ -84,17 +85,18 @@ async def health():
     global _last_request_time
     _last_request_time = time.time()
     
-    idle_mins = (time.time() - _last_request_time) / 60
+    idle_secs = time.time() - _last_request_time
     return {
         "status": "ready",
         "voices": VOICES,
         "idle_timeout_mins": IDLE_TIMEOUT_SECONDS / 60,
+        "idle_secs": idle_secs,
     }
 
 
 @app.get("/tts")
 async def tts(text: str, voice: str = "alba"):
-    """Ultra-fast streaming TTS."""
+    """Streaming TTS with per-request deep-copied voice state."""
     global _last_request_time
     _last_request_time = time.time()
     
@@ -105,22 +107,33 @@ async def tts(text: str, voice: str = "alba"):
         raise HTTPException(status_code=400, detail=f"Voice must be one of: {VOICES}")
     
     model = get_model()
-    voice_state = get_voice_state(voice)
+    # Deep-copy the cached voice state so each request gets its own
+    # independent copy. pocket-tts also copies internally (copy_state=True),
+    # but an explicit copy here is belt-and-suspenders protection against
+    # any mutation leaking between requests.
+    voice_state = copy.deepcopy(get_voice_state(voice))
     
     async def generate():
+        nonlocal model, voice_state
         yield wav_header(model.sample_rate)
         for chunk in model.generate_audio_stream(voice_state, text.strip()):
             yield (chunk.clamp(-1, 1) * 32767).short().numpy().tobytes()
             await asyncio.sleep(0)
-        yield bytes(int(model.sample_rate * 0.15) * 2)  # Trailing silence
+        # Trailing silence — a few ms prevents click/pop at end
+        yield bytes(int(model.sample_rate * 0.05) * 2)
     
     return StreamingResponse(generate(), media_type="audio/wav")
 
 
 def main():
-    """Start the speakturbo daemon."""
+    """Start the speakturbo daemon.
+    Pre-warms the default voice so the first request is fast.
+    """
     get_model()
     get_voice_state("alba")  # Pre-warm default
+    
+    global _last_request_time
+    _last_request_time = time.time()
     
     # Start idle monitor thread
     monitor = threading.Thread(target=idle_monitor, daemon=True)
@@ -128,7 +141,7 @@ def main():
     
     print(f"Voices: {VOICES}")
     print(f"Auto-shutdown after {IDLE_TIMEOUT_SECONDS/60:.0f} min idle")
-    print("Starting on :7125")
+    print("Daemon listening on http://127.0.0.1:7125")
     uvicorn.run(app, host="127.0.0.1", port=7125, log_level="warning")
 
 
