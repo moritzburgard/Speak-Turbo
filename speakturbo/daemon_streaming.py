@@ -5,6 +5,7 @@ Auto-shuts down after 1 hour idle.
 """
 
 import asyncio
+import copy
 import struct
 import threading
 import time
@@ -105,7 +106,11 @@ async def tts(text: str, voice: str = "alba"):
         raise HTTPException(status_code=400, detail=f"Voice must be one of: {VOICES}")
     
     model = get_model()
-    voice_state = get_voice_state(voice)
+    # Deep-copy the cached voice state so each request gets its own
+    # independent copy. pocket-tts also copies internally (copy_state=True),
+    # but an explicit copy here is belt-and-suspenders protection against
+    # any mutation leaking between requests.
+    voice_state = copy.deepcopy(get_voice_state(voice))
     
     async def generate():
         yield wav_header(model.sample_rate)
